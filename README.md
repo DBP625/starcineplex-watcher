@@ -48,14 +48,14 @@ You need a GitHub account, Telegram and (optionally) the ntfy app.
    - `TELEGRAM_BOT_TOKEN`
    - `TELEGRAM_CHAT_ID`
    - `NTFY_TOPIC` (optional)
-6. **Actions** tab → enable workflows → **Doomsday Watcher** (left sidebar) → **Run workflow**.
+6. **Actions** tab → enable workflows → **Star Cineplex Watcher** (left sidebar) → **Run workflow**.
 7. After about a minute, send `/movies` to your bot.
 
-Each run checks every 60 seconds for about 5.5 hours; a new run is queued every hour and starts when the previous one ends. To stop: **Actions → Doomsday Watcher → ⋯ → Disable workflow**.
+Each run checks every 60 seconds for about 5.5 hours; a new run is queued every hour and starts when the previous one ends. To stop: **Actions → Star Cineplex Watcher → ⋯ → Disable workflow**.
 
 ### Updating the code
 
-After you push changes, the running job keeps its old code. To switch now, **cancel** the running run, then start a new one from **Doomsday Watcher → Run workflow**. Don't use **Re-run jobs**: it re-runs the old code.
+After you push changes, the running job keeps its old code. To switch now, **cancel** the running run, then start a new one from **Star Cineplex Watcher → Run workflow**. Don't use **Re-run jobs**: it re-runs the old code.
 
 Run only **one** copy per bot (GitHub *or* PC, not both): two copies split your Telegram messages and alert twice.
 

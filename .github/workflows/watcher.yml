@@ -1,4 +1,4 @@
-# Runs Doomsday Watcher 24/7 on GitHub's servers — no PC needed.
+# Runs Star Cineplex Watcher 24/7 on GitHub's servers — no PC needed.
 #
 # How continuity works:
 #   * Each job polls every 60s for ~5h40m, then exits cleanly (jobs are capped at 6h).
@@ -11,9 +11,9 @@
 #   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, NTFY_TOPIC
 #
 # The watcher stops itself after watch.watch_until in config.yaml; disable this workflow
-# (Actions tab -> Doomsday Watcher -> "..." -> Disable workflow) once you have your tickets.
+# (Actions tab -> Star Cineplex Watcher -> "..." -> Disable workflow) once you have your tickets.
 
-name: Doomsday Watcher
+name: Star Cineplex Watcher
 
 on:
   schedule:
@@ -21,7 +21,7 @@ on:
   workflow_dispatch: {}     # "Run workflow" button for starting it right now
 
 concurrency:
-  group: doomsday-watcher
+  group: doomsday-watcher  # keep: renaming would let an old and a new run overlap once
   cancel-in-progress: false
 
 permissions:
