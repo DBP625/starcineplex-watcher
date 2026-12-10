@@ -1,0 +1,81 @@
+# Runs Doomsday Watcher 24/7 on GitHub's servers — no PC needed.
+#
+# How continuity works:
+#   * Each job polls every 60s for ~5h40m, then exits cleanly (jobs are capped at 6h).
+#   * The cron below queues a run every hour. `concurrency` lets only ONE run execute and keeps
+#     one queued, so the queued run starts the moment the current one finishes.
+#   * state.json is carried between runs with actions/cache, so a drop is alerted once, not
+#     once per run.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, NTFY_TOPIC
+#
+# The watcher stops itself after watch.watch_until in config.yaml; disable this workflow
+# (Actions tab -> Doomsday Watcher -> "..." -> Disable workflow) once you have your tickets.
+
+name: Doomsday Watcher
+
+on:
+  schedule:
+    - cron: "7 * * * *"   # hourly; only queues a run if none is waiting
+  workflow_dispatch: {}     # "Run workflow" button for starting it right now
+
+concurrency:
+  group: doomsday-watcher
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Dhaka
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        run: |
+          missing=""
+          [ -n "$TELEGRAM_BOT_TOKEN" ] || missing="$missing TELEGRAM_BOT_TOKEN"
+          [ -n "$TELEGRAM_CHAT_ID" ]   || missing="$missing TELEGRAM_CHAT_ID"
+          [ -n "$NTFY_TOPIC" ]         || missing="$missing NTFY_TOPIC"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Playwright is not needed for the starcineplex.com (kichole) provider.
+      - name: Install dependencies
+        run: pip install "requests>=2.31.0" "PyYAML>=6.0.1" "python-dotenv>=1.0.0"
+
+      - name: Restore watcher state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: watcher-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: watcher-state-
+
+      - name: Watch (about 5h30m)
+        run: python watcher.py --max-runtime-minutes 330
+
+      - name: Ensure state file exists
+        if: always()
+        run: "[ -f state.json ] || echo '{}' > state.json"
+
+      - name: Save watcher state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: watcher-state-${{ github.run_id }}-${{ github.run_attempt }}

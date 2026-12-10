@@ -1,0 +1,10 @@
+.env
+state.json
+state.json.tmp
+state.*.json
+logs/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/

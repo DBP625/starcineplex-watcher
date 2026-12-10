@@ -1,0 +1,81 @@
+# Doomsday Watcher — Star Cineplex Chattogram Configuration
+# Based on CineAlert-BD-Teardown-and-Revised-Watcher-Spec.md
+
+movie:
+  # "avengers" alone would also match "Avengers Endgame: Encore" (a real Star Cineplex listing).
+  title_match: ["doomsday"]
+  exclude_match: ["trailer", "coming soon", "teaser"]
+  site_movie_id: "644a3bb9-0dca-4b45-87b4-f86c90936dc5"   # Avengers: Doomsday on starcineplex.com
+
+watch:
+  cinema_id: "chattogram"             # Label used in state.json watch keys (venue is set under endpoints.kichole)
+  cinema_name: "Star Cineplex Chattogram (Bali Arcade)"
+  cinema_match: ["chattogram", "chittagong", "bali arcade", "ctg"]
+  dates:
+    - "2026-12-16"                    # Star Cineplex catalogue release date
+    - "2026-12-17"
+    - "2026-12-18"
+    - "2026-12-19"
+    - "2026-12-20"
+  wildcard_first_available: true      # Alert on ANY bookable date even outside the list above
+  poll_seconds: 60                    # Honest 60s cadence (loop-based, no cron drift)
+  request_delay_seconds: 1.2          # Polite pacing between API calls
+  keep_watching_after_drop: true      # Keep catching new halls & better seats after first drop
+  watch_until: "2026-12-20T23:59:00+06:00"
+  state_file: "state.json"
+  health_alert_after_failures: 5      # Phone notice if this many cycles in a row fetch nothing (0 = off)
+
+seats:
+  group_size: 3
+  preference: "back"                  # "back" | "middle" | "front"
+  weights:
+    row: 0.50
+    center: 0.35
+    edge_penalty: 0.10
+    row_space: 0.05
+  avoid_last_row: true                # Prefer deep back (second/third from last) over wall row
+  alert_if_better_by: 6               # Re-alert when a 3-seat block beats best seen by 6+ pts
+  max_backups: 2
+
+alerts:
+  telegram: true                      # Requires TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in .env
+  ntfy_server: "https://ntfy.sh"
+  ntfy_topic: "doomsday-ctg-change-me-7f3k9q2x"   # Change to your own unguessable topic
+  escalate_after_minutes: 3           # Repeat urgent ntfy alarm every 3 minutes
+  max_escalations: 4                  # Total urgent pings (t+0, +3m, +6m, +9m)
+  telegram_commands: true             # Interactive bot: /status /shows /seats /stop /pause /resume /group /pref
+  quiet_hours: null                   # Deliberately null: a 3am drop must wake you
+
+endpoints:
+  # "kichole" = current starcineplex.com platform (public JSON API at api.kichole.com). Works as-is.
+  # "generic" = legacy mode: the manual JSON URLs below + Playwright fallback.
+  provider: "kichole"
+  kichole:
+    api_base: "https://api.kichole.com"
+    site_base: "https://starcineplex.com"
+    org_id: "0ab00001-0000-0000-0000-000000000001"     # Star Cineplex
+    venue_id: "429925b0-b1a5-42bd-b109-4d189c608797"   # Bali Arcade, Chattogram
+    venue_slug: "bali-arcade"                          # Used only if venue_id is blank
+  booking_url: "https://starcineplex.com/movies/avengers-doomsday"   # Fallback only; alerts link straight to the show's seat page
+  # ---- generic provider only (ignored when provider is "kichole") ----
+  showtime_page_url: "https://starcineplex.com/showtimes"
+  movies: "REPLACE_FROM_DEVTOOLS"     # Optional: movie list / coming-soon + available dates
+  showtimes: "REPLACE_FROM_DEVTOOLS"  # Supports {cinema}, {date}, {movie_id}
+  seatplan: "REPLACE_FROM_DEVTOOLS"   # Supports {show_id}, {cinema}, {date}
+  method: "GET"                       # "GET" or "POST" (per-endpoint override supported via dict)
+  timeout_seconds: 12
+  seat_map_public: true               # Set false if Star Cineplex requires login for seat plans
+  extra_headers: {}                   # Optional static headers (put auth tokens in .env instead)
+
+playwright:                           # generic provider only
+  enabled: true                       # Automatic fallback if JSON endpoints aren't set or fail
+  headless: true
+  timeout_ms: 25000
+  wait_after_load_ms: 2500
+  selectors:
+    # Override these if Star Cineplex changes DOM structure
+    movie_cards: "[data-movie], .movie-card, .movie-item, .film-item, article"
+    cinema_select: "select[name*='branch'], select[name*='cinema'], select[name*='theater'], [data-branch]"
+    date_items: "[data-date], .date-item, .date-tab, button[class*='date']"
+    showtime_items: "[data-showtime], [data-show-id], .showtime-btn, .show-time, a[href*='seat'], button[class*='time']"
+    seat_items: "[data-seat], [data-seat-id], .seat, .seat-item"
