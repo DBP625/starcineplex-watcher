@@ -5,12 +5,16 @@ next cycle, so this works the same on a PC and on GitHub Actions. Only the confi
 TELEGRAM_CHAT_ID is answered; anyone else who finds the bot is ignored.
 
 Commands:
-    /status            watcher health, dates, what's on sale, best seats seen
-    /shows             open Doomsday showtimes with Book buttons
-    /seats [day]       live best-seat check for each open show (e.g. /seats 18)
-    /stop              silence a repeating alarm (also the 🔕 button on alerts)
-    /pause, /resume    mute / unmute ticket alerts
-    /group N           seats needed together (1-10)
+    /movies             catalogue with tap-to-watch buttons
+    /watch <name>       start watching a movie        /unwatch <name>  stop
+    /list               your watch list and what's on sale
+    /branch             choose cinemas (tap to toggle)
+    /status             watcher health and settings
+    /shows [movie]      open showtimes with Book buttons
+    /seats [day] [movie]  live best-seat check, e.g. /seats 18 or /seats dune
+    /stop               silence a repeating alarm (also the 🔕 button on alerts)
+    /pause, /resume     mute / unmute ticket alerts
+    /group N            seats needed together (1-10)
     /pref back|middle|front
     /help
 """
@@ -20,24 +24,29 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Optional
 
 import requests
 
 from src.differ import load as load_state, save as save_state
-from src.models import SeatRecommendation, Showtime
 from src.notifier import SILENCE_CALLBACK, format_date_human
 
 logger = logging.getLogger(__name__)
 
 STALE_MESSAGE_SECONDS = 600  # ignore commands older than this when a run starts
 MAX_SEAT_CHECKS = 8          # live seat-map fetches per /seats request
+MAX_BUTTONS = 20
 PREFERENCES = ("back", "middle", "front")
 
 COMMANDS = [
-    ("status", "Watcher health and what's on sale"),
-    ("shows", "Open Doomsday showtimes with Book buttons"),
-    ("seats", "Live best seats now (optional day, e.g. /seats 18)"),
+    ("movies", "All movies — tap to watch / unwatch"),
+    ("watch", "Watch a movie, e.g. /watch dune"),
+    ("unwatch", "Stop watching, e.g. /unwatch dune"),
+    ("list", "Your watch list and what's on sale"),
+    ("branch", "Choose cinemas (tap to toggle)"),
+    ("status", "Watcher health and settings"),
+    ("shows", "Open showtimes with Book buttons"),
+    ("seats", "Live best seats, e.g. /seats 18 or /seats dune"),
     ("stop", "Silence a repeating alarm"),
     ("pause", "Mute ticket alerts"),
     ("resume", "Unmute ticket alerts"),
@@ -46,26 +55,13 @@ COMMANDS = [
     ("help", "List commands"),
 ]
 
-
-class EngineView(Protocol):
-    """What the bot needs from WatcherEngine (kept as a protocol to avoid a circular import)."""
-
-    cfg: Any
-    last_cycle_ok: bool
-    last_cycle_error: str
-    last_check_at: Optional[datetime]
-    last_dates: list[str]
-    last_shows: dict[str, list[Showtime]]
-
-    def live_seat_report(
-        self, date: Optional[str] = None, max_shows: int = MAX_SEAT_CHECKS
-    ) -> tuple[Optional[str], list[tuple[Showtime, Optional[SeatRecommendation], str]]]: ...
+Button = dict[str, str]  # {"text":..., "url":...} or {"text":..., "callback_data":...}
 
 
 class TelegramBot:
     def __init__(
         self,
-        engine: EngineView,
+        engine: Any,
         dispatcher: Any,
         health: Any = None,
         session: Optional[requests.Session] = None,
@@ -93,14 +89,33 @@ class TelegramBot:
             raise RuntimeError(f"Telegram {method} failed: {data.get('description')}")
         return data.get("result")
 
-    def send(self, text: str, buttons: Optional[list[tuple[str, str]]] = None) -> None:
+    def send(self, text: str, buttons: Optional[list[Button]] = None) -> None:
         payload: dict[str, Any] = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True}
         if buttons:
-            payload["reply_markup"] = {"inline_keyboard": [[{"text": t, "url": u}] for t, u in buttons]}
+            payload["reply_markup"] = _keyboard(buttons)
         try:
             self._api("sendMessage", **payload)
         except Exception as exc:
             logger.error("Telegram reply failed: %s", exc)
+
+    def _edit(self, message: dict[str, Any], text: str, buttons: list[Button]) -> None:
+        try:
+            self._api(
+                "editMessageText",
+                chat_id=self.chat_id,
+                message_id=message.get("message_id"),
+                text=text,
+                reply_markup=_keyboard(buttons),
+            )
+        except Exception as exc:
+            logger.debug("editMessageText failed (%s); sending a new message", exc)
+            self.send(text, buttons)
+
+    def _answer(self, cb: dict[str, Any], note: str) -> None:
+        try:
+            self._api("answerCallbackQuery", callback_query_id=cb["id"], text=note)
+        except Exception:
+            pass
 
     def setup(self) -> None:
         """Register the command menu shown when you type '/' in the chat."""
@@ -138,16 +153,21 @@ class TelegramBot:
     def handle_update(self, upd: dict[str, Any]) -> None:
         cb = upd.get("callback_query")
         if cb:
-            chat = str(((cb.get("message") or {}).get("chat") or {}).get("id") or "")
-            if chat != self.chat_id:
+            message = cb.get("message") or {}
+            if str((message.get("chat") or {}).get("id") or "") != self.chat_id:
                 return
-            if cb.get("data") == SILENCE_CALLBACK:
+            data = str(cb.get("data") or "")
+            if data == SILENCE_CALLBACK:
                 was_ringing = self.dispatcher.acknowledge()
-                note = "Alarm silenced" if was_ringing else "No alarm was ringing"
-                try:
-                    self._api("answerCallbackQuery", callback_query_id=cb["id"], text=note)
-                except Exception:
-                    pass
+                self._answer(cb, "Alarm silenced" if was_ringing else "No alarm was ringing")
+            elif data.startswith("w:"):
+                self._answer(cb, self._toggle_watch(data[2:]))
+                text, buttons = self._movies_view()
+                self._edit(message, text, buttons)
+            elif data.startswith("b:"):
+                self._answer(cb, self._toggle_branch(data[2:]))
+                text, buttons = self._branch_view()
+                self._edit(message, text, buttons)
             return
 
         msg = upd.get("message") or {}
@@ -174,18 +194,189 @@ class TelegramBot:
         logger.info("Telegram command: %s", text)
         handler(args)
 
+    # ------------------------------------------------------- watch list / branches
+    def _state(self) -> dict[str, Any]:
+        return load_state(self.cfg.watch.state_file)
+
+    def _watches(self) -> list[dict[str, Any]]:
+        return self.engine.watches(self._state())
+
+    def _watched_ids(self) -> set[str]:
+        return {str(w.get("movie_id")) for w in self._watches() if w.get("movie_id")}
+
+    def _catalog(self) -> list[Any]:
+        try:
+            return [m for m in self.engine.catalog() if m.movie_id]
+        except Exception as exc:
+            logger.warning("Catalogue unavailable: %s", exc)
+            return []
+
+    def _toggle_watch(self, movie_id: str) -> str:
+        if movie_id in self._watched_ids():
+            return self._unwatch_ids({movie_id})
+        movie = next((m for m in self._catalog() if m.movie_id == movie_id), None)
+        if movie is None:
+            return "That movie is no longer listed"
+        return self._watch_movie(movie)
+
+    def _watch_movie(self, movie: Any) -> str:
+        entry = {"movie_id": movie.movie_id, "title": movie.title, "match": [], "baseline": True}
+
+        def apply(st: dict[str, Any]) -> None:
+            watches = self.engine.watches(st)
+            if movie.movie_id not in {str(w.get("movie_id")) for w in watches}:
+                watches.append(entry)
+            _settings(st)["watches"] = watches
+
+        self._update_state(apply)
+        return f"Watching {movie.title}"
+
+    def _unwatch_ids(self, movie_ids: set[str]) -> str:
+        removed: list[str] = []
+
+        def apply(st: dict[str, Any]) -> None:
+            keep = []
+            for w in self.engine.watches(st):
+                key = str(w.get("movie_id") or ((w.get("match") or [""])[0])).lower()
+                if key in movie_ids or str(w.get("movie_id")) in movie_ids:
+                    removed.append(str(w.get("title") or key))
+                    _forget(st, key)
+                else:
+                    keep.append(w)
+            _settings(st)["watches"] = keep
+
+        self._update_state(apply)
+        return f"Stopped watching {', '.join(removed)}" if removed else "Not on your watch list"
+
+    def _toggle_branch(self, venue_id: str) -> str:
+        names = {v["id"]: v["name"] for v in self.engine.all_venues()}
+        if venue_id not in names:
+            return "Unknown branch"
+        result = ""
+
+        def apply(st: dict[str, Any]) -> None:
+            nonlocal result
+            ids = self.engine.venue_ids(st)
+            if venue_id in ids:
+                if len(ids) == 1:
+                    result = "Keep at least one branch"
+                    return
+                ids.remove(venue_id)
+                result = f"Removed {names[venue_id]}"
+            else:
+                ids.append(venue_id)
+                result = f"Added {names[venue_id]}"
+            _settings(st)["venues"] = ids
+
+        self._update_state(apply)
+        return result
+
+    def _movies_view(self) -> tuple[str, list[Button]]:
+        movies = self._catalog()
+        if not movies:
+            return "Couldn't load the movie list right now. Try again in a minute.", []
+        watched = self._watched_ids()
+        now = [m for m in movies if not m.is_coming_soon]
+        soon = [m for m in movies if m.is_coming_soon]
+        lines = ["🎬 Star Cineplex movies — tap to watch / unwatch", ""]
+        if now:
+            lines.append("Now showing: " + ", ".join(m.title for m in now))
+        if soon:
+            lines.append("Coming soon: " + ", ".join(m.title for m in soon))
+        buttons = [
+            {"text": f"{'✅' if m.movie_id in watched else '➕'} {m.title}", "callback_data": f"w:{m.movie_id}"}
+            for m in (soon + now)[:40]
+        ]
+        return "\n".join(lines), buttons
+
+    def _branch_view(self) -> tuple[str, list[Button]]:
+        venues = self.engine.all_venues()
+        if not venues:
+            return f"This setup watches one cinema: {self.cfg.watch.cinema_name}", []
+        selected = set(self.engine.venue_ids(self._state()))
+        lines = ["📍 Branches — tap to add / remove", ""]
+        lines += [f"{'✅' if v['id'] in selected else '▫️'} {v['name']}" for v in venues]
+        buttons = [
+            {"text": f"{'✅' if v['id'] in selected else '➕'} {v['name']}", "callback_data": f"b:{v['id']}"}
+            for v in venues
+        ]
+        return "\n".join(lines), buttons
+
     # --------------------------------------------------------------- commands
     def cmd_start(self, args: list[str]) -> None:
         self.cmd_help(args)
 
     def cmd_help(self, args: list[str]) -> None:
-        lines = ["🎬 Doomsday Watcher commands", ""]
+        lines = ["🎬 Star Cineplex Watcher commands", ""]
         lines += [f"/{c} — {d}" for c, d in COMMANDS]
         self.send("\n".join(lines))
 
+    def cmd_movies(self, args: list[str]) -> None:
+        text, buttons = self._movies_view()
+        self.send(text, buttons)
+
+    def cmd_watch(self, args: list[str]) -> None:
+        if not args:
+            self.cmd_movies(args)
+            return
+        query = " ".join(args).lower()
+        hits = [m for m in self._catalog() if query in m.title.lower()]
+        if not hits:
+            self.send(f"No Star Cineplex movie matches {query!r}. Send /movies to see the list.")
+        elif len(hits) == 1:
+            m = hits[0]
+            if m.movie_id in self._watched_ids():
+                self.send(f"Already watching {m.title}.")
+                return
+            self._watch_movie(m)
+            self.send(
+                f"👀 Watching {m.title}. I'll alert you when tickets open or new shows/better seats appear "
+                f"at your branches. Anything already on sale: /shows"
+            )
+        else:
+            buttons = [{"text": f"➕ {m.title}", "callback_data": f"w:{m.movie_id}"} for m in hits[:MAX_BUTTONS]]
+            self.send(f"Several movies match {query!r} — tap one:", buttons)
+
+    def cmd_unwatch(self, args: list[str]) -> None:
+        watches = self._watches()
+        if not watches:
+            self.send("Your watch list is empty.")
+            return
+        if not args:
+            buttons = [
+                {"text": f"✖ {w.get('title')}", "callback_data": f"w:{w['movie_id']}"}
+                for w in watches
+                if w.get("movie_id")
+            ]
+            self.send("Tap a movie to stop watching it:", buttons)
+            return
+        query = " ".join(args).lower()
+        hits = [w for w in watches if query in str(w.get("title") or "").lower()]
+        if not hits:
+            self.send(f"Nothing on your watch list matches {query!r}. Send /list.")
+            return
+        keys = {str(w.get("movie_id") or (w.get("match") or [""])[0]).lower() for w in hits}
+        self.send("🗑 " + self._unwatch_ids(keys) + ".")
+
+    def cmd_list(self, args: list[str]) -> None:
+        watches = self._watches()
+        if not watches:
+            self.send("Your watch list is empty. Send /movies to add one.")
+            return
+        lines = ["👀 Watching", ""]
+        for t in self.engine.targets(self._state()):
+            lines.append(f"• {t.title} — {self._sale_summary(t.key)}")
+        venues = self.engine.last_venues or self.engine.venues(self._state())
+        lines += ["", "Branches: " + "; ".join(_short_venue(v.name) for v in venues)]
+        self.send("\n".join(lines))
+
+    def cmd_branch(self, args: list[str]) -> None:
+        text, buttons = self._branch_view()
+        self.send(text, buttons)
+
     def cmd_status(self, args: list[str]) -> None:
         e = self.engine
-        st = load_state(self.cfg.watch.state_file)
+        st = self._state()
         settings = st.get("settings") or {}
         now = datetime.now(timezone.utc)
 
@@ -193,73 +384,76 @@ class TelegramBot:
             check = "not yet"
         else:
             ago = int((now - e.last_check_at).total_seconds())
-            local = e.last_check_at.astimezone().strftime("%H:%M:%S")
-            check = f"{local} ({ago}s ago)"
+            check = f"{e.last_check_at.astimezone().strftime('%H:%M:%S')} ({ago}s ago)"
         if e.last_cycle_ok:
             health = "✅ OK"
         else:
             fails = getattr(self.health, "consecutive_failures", 0)
             health = f"❌ failing ({fails} cycle(s)): {e.last_cycle_error[:120]}"
 
-        on_sale = [f"{_short_date(d)}: {len(shows)} show(s)" for d, shows in sorted(e.last_shows.items()) if shows]
-        best = st.get("best_seat") or {}
-        blocks = st.get("best_block") or {}
-        best_lines = [
-            f"{_short_date(k.split('|', 1)[-1])}: {blocks.get(k, '?')} ({best[k]:.0f}/100)"
-            for k in sorted(best)
-        ]
-        until = self.cfg.watch.watch_until
-        lines = [
-            f"🎬 Avengers: Doomsday — {self.cfg.watch.cinema_name}",
-            "",
-            f"Last check: {check} {health}",
-            f"Dates: {', '.join(_short_date(d) for d in e.last_dates) or '—'}",
-            f"On sale: {'; '.join(on_sale) if on_sale else 'not yet'}",
-        ]
-        if best_lines:
-            lines.append("Best seats seen: " + "; ".join(best_lines))
+        lines = ["🎬 Star Cineplex Watcher", "", f"Last check: {check} {health}"]
+        targets = e.targets(st)
+        lines.append("Watching: " + ("; ".join(f"{t.title} ({self._sale_summary(t.key)})" for t in targets) or "nothing"))
+        venues = e.last_venues or e.venues(st)
+        lines.append("Branches: " + "; ".join(_short_venue(v.name) for v in venues))
         lines += [
             f"Alerts: {'⏸ PAUSED' if settings.get('paused') else '🔔 ON'}",
             f"Seats: {self.cfg.seats.group_size} together, prefer {self.cfg.seats.preference}",
         ]
+        until = self.cfg.watch.watch_until
         if until is not None:
             lines.append(f"Watching until: {until.strftime('%d %b %H:%M')}")
         self.send("\n".join(lines))
 
     def cmd_shows(self, args: list[str]) -> None:
-        shows = [(d, s) for d, lst in sorted(self.engine.last_shows.items()) for s in lst]
-        if not shows:
-            self.send("No Doomsday shows on sale yet at Bali Arcade. I'll alert you the minute they appear.")
+        needle = " ".join(args).lower()
+        groups = [
+            g
+            for g in self.engine.last_groups.values()
+            if g.shows and needle in g.target.title.lower()
+        ]
+        if not groups:
+            what = f"matching {needle!r}" if needle else "for your watch list"
+            self.send(f"No shows on sale {what} at your branches yet. I'll alert you the minute they appear.")
             return
-        lines = ["🎟 Open Doomsday showtimes", ""]
-        buttons: list[tuple[str, str]] = []
-        for d, s in shows:
-            seats = f", {s.available_seats} seats left" if s.available_seats is not None else ""
-            label = f"{_short_date(d)} {s.time}{' · ' + s.hall if s.hall else ''}"
-            lines.append(f"• {label}{seats}")
-            if s.booking_url and len(buttons) < 20:
-                buttons.append((f"Book {label}", s.booking_url))
+        groups.sort(key=lambda g: (g.target.title, g.date, g.venue.name))
+        lines: list[str] = ["🎟 Open showtimes"]
+        buttons: list[Button] = []
+        current = None
+        for g in groups:
+            if g.target.title != current:
+                current = g.target.title
+                lines += ["", f"🎬 {current}"]
+            for s in g.shows:
+                seats = f", {s.available_seats} left" if s.available_seats is not None else ""
+                label = f"{_short_date(g.date)} {s.time}{' · ' + s.hall if s.hall else ''}"
+                lines.append(f"• {label} — {_short_venue(g.venue.name)}{seats}")
+                if s.booking_url and len(buttons) < MAX_BUTTONS:
+                    buttons.append({"text": f"Book {g.target.title[:18]} {label}", "url": s.booking_url})
         self.send("\n".join(lines), buttons)
 
     def cmd_seats(self, args: list[str]) -> None:
-        date = _resolve_day(args[0], self.engine.last_dates + list(self.engine.last_shows)) if args else None
-        if args and date is None:
-            self.send(f"Couldn't read the day {args[0]!r}. Try /seats 18 or /seats 2026-12-18.")
+        known = sorted({g.date for g in self.engine.last_groups.values()})
+        date = _resolve_day(args[0], known) if args else None
+        if args and date is None and (args[0].isdigit() or args[0][:4].isdigit()):
+            self.send(f"No open shows on day {args[0]!r}. Try /seats 18 or /seats 2026-12-18 (or /shows).")
             return
-        if not any(self.engine.last_shows.values()):
-            self.send("No Doomsday shows on sale yet, so there are no seat maps to check.")
+        movie = " ".join(args[1:] if date else args) or None
+        if not any(g.shows for g in self.engine.last_groups.values()):
+            self.send("Nothing on your watch list is on sale yet, so there are no seat maps to check.")
             return
         self.send("🔎 Checking live seat maps…")
-        day, report = self.engine.live_seat_report(date=date)
+        day, report = self.engine.live_seat_report(date=date, movie=movie, max_shows=MAX_SEAT_CHECKS)
         if not report:
-            self.send(f"No open shows on {_short_date(date)}." if date else "No open shows found.")
+            bits = [f"on {_short_date(date)}" if date else "", f"for {movie!r}" if movie else ""]
+            self.send(f"No open shows {' '.join(b for b in bits if b)}.".replace("  ", " "))
             return
-        g = self.cfg.seats.group_size
-        lines = [f"💺 Best {g} together — {format_date_human(day or '')}", ""]
-        buttons: list[tuple[str, str]] = []
-        ranked = sorted(report, key=lambda r: -(r[1].best.score if r[1] else -1))
-        for show, rec, status in ranked:
-            head = f"{show.time}{' · ' + show.hall if show.hall else ''}"
+        g_size = self.cfg.seats.group_size
+        lines = [f"💺 Best {g_size} together — {format_date_human(day or '')}", ""]
+        buttons: list[Button] = []
+        ranked = sorted(report, key=lambda r: -(r[2].best.score if r[2] else -1))
+        for grp, show, rec, status in ranked:
+            head = f"{grp.target.title} {show.time}{' · ' + show.hall if show.hall else ''} ({_short_venue(grp.venue.name)})"
             if rec is not None:
                 lines.append(f"{head}: {rec.best.label} — {rec.best.score:.0f}/100, {rec.best.reason}")
                 if rec.backups:
@@ -267,11 +461,11 @@ class TelegramBot:
             elif status == "private":
                 lines.append(f"{head}: seat map needs login — open it directly")
             elif status == "no_group":
-                lines.append(f"{head}: no {g} seats together left")
+                lines.append(f"{head}: no {g_size} seats together left")
             else:
                 lines.append(f"{head}: seat map unavailable")
-            if show.booking_url:
-                buttons.append((f"Book {head}", show.booking_url))
+            if show.booking_url and len(buttons) < MAX_BUTTONS:
+                buttons.append({"text": f"Book {grp.target.title[:18]} {show.time}", "url": show.booking_url})
         self.send("\n".join(lines), buttons)
 
     def cmd_stop(self, args: list[str]) -> None:
@@ -309,6 +503,15 @@ class TelegramBot:
         self.send(f"🎯 Now preferring {pref} rows. Send /seats to see the best right now.")
 
     # ---------------------------------------------------------------- helpers
+    def _sale_summary(self, target_key: str) -> str:
+        groups = [g for g in self.engine.last_groups.values() if g.target.key == target_key and g.shows]
+        if not groups:
+            return "not on sale yet"
+        per_date: dict[str, int] = {}
+        for g in groups:
+            per_date[g.date] = per_date.get(g.date, 0) + len(g.shows)
+        return "on sale: " + ", ".join(f"{_short_date(d)} ({n})" for d, n in sorted(per_date.items()))
+
     def _change_seat_setting(self, key: str, value: Any) -> None:
         def apply(st: dict[str, Any]) -> None:
             _settings(st)[key] = value
@@ -325,11 +528,29 @@ class TelegramBot:
         save_state(st, self.cfg.watch.state_file)
 
 
+def _keyboard(buttons: list[Button]) -> dict[str, Any]:
+    return {"inline_keyboard": [[b] for b in buttons]}
+
+
 def _settings(state: dict[str, Any]) -> dict[str, Any]:
     s = state.get("settings")
     if not isinstance(s, dict):
         s = state["settings"] = {}
     return s
+
+
+def _forget(state: dict[str, Any], target_key: str) -> None:
+    """Drop snapshots / best seats / alert marks of an unwatched movie."""
+    prefix = f"{target_key}|"
+    for section in ("snapshots", "best_seat", "best_block", "alerted"):
+        table = state.get(section)
+        if isinstance(table, dict):
+            for k in [k for k in table if k.startswith(prefix)]:
+                del table[k]
+
+
+def _short_venue(name: str) -> str:
+    return name.replace("Star Cineplex ", "")
 
 
 def _short_date(iso: Optional[str]) -> str:
@@ -340,7 +561,7 @@ def _short_date(iso: Optional[str]) -> str:
 
 
 def _resolve_day(arg: str, known_dates: list[str]) -> Optional[str]:
-    """'18' / '2026-12-18' -> an ISO date (day numbers are matched against watched dates)."""
+    """'18' / '2026-12-18' -> an ISO date (day numbers are matched against known dates)."""
     arg = arg.strip()
     try:
         return datetime.strptime(arg, "%Y-%m-%d").date().isoformat()

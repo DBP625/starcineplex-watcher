@@ -82,15 +82,21 @@ While the watcher runs, the bot answers **your** chat (other chats are ignored),
 
 | Command | What it does |
 |---|---|
-| `/status` | Last check, health, watched dates, what's on sale, best seats seen |
-| `/shows` | Open Doomsday showtimes with **Book** buttons |
-| `/seats [day]` | Live best-seat check for each open show, e.g. `/seats 18` |
+| `/movies` | Every Star Cineplex movie, tap ➕/✅ to watch or unwatch |
+| `/watch <name>` / `/unwatch <name>` | e.g. `/watch dune` |
+| `/list` | Your watch list and what's on sale |
+| `/branch` | Pick cinemas (all 9 branches; default Bali Arcade, Chattogram) |
+| `/status` | Last check, health, watch list, branches, settings |
+| `/shows [movie]` | Open showtimes with **Book** buttons |
+| `/seats [day] [movie]` | Live best-seat check, e.g. `/seats 18` or `/seats dune` |
 | `/stop` or the 🔕 button on an alert | Silence a repeating alarm |
 | `/pause` / `/resume` | Mute or unmute ticket alerts (watching continues) |
 | `/group N` | Number of seats together (1–10) |
 | `/pref back\|middle\|front` | Seat-zone preference |
 
-`/pause`, `/group` and `/pref` are saved in `state.json`, so they survive restarts and GitHub runs. Run only **one** watcher at a time (PC or GitHub, not both): two copies would split your Telegram messages between them and alert you twice. Turn the bot off with `alerts.telegram_commands: false`.
+A movie you add that is **already on sale** doesn't ring the alarm: what's on sale becomes its baseline, and you're alerted only for new showtimes and better seats (`/shows` lists the current ones). Coming-soon movies alert the moment tickets open.
+
+The watch list, branches, `/pause`, `/group` and `/pref` are saved in `state.json`, so they survive restarts and GitHub runs. Run only **one** watcher at a time (PC or GitHub, not both): two copies would split your Telegram messages between them and alert you twice. Turn the bot off with `alerts.telegram_commands: false`.
 
 ## Run 24/7 on GitHub Actions (no PC needed)
 

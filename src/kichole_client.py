@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -194,6 +195,44 @@ class KicholeCineplexClient:
             target = matches_movie(self._title_for(mid), self.movie_cfg, mid)
             out.append(self._to_showtime(s, hall_lookup=target))
         out.sort(key=lambda sh: str(sh.raw.get("time") or ""))
+        return out
+
+    # ------------------------------------------------- multi-movie / multi-branch
+    def catalog(self) -> list[MovieListing]:
+        """Now-showing + coming-soon catalogue (no extra show requests)."""
+        out = []
+        for m in self._catalog():
+            mid, title = str(m.get("id") or ""), _en(m.get("title"))
+            if mid and title:
+                out.append(MovieListing(title=title, movie_id=mid, is_coming_soon=bool(m.get("isUpcoming")), raw=m))
+        return out
+
+    def venues(self) -> list[dict[str, str]]:
+        """Star Cineplex branches: [{'id','name','slug'}]."""
+        if not getattr(self, "_venues", None):
+            data = self._get("catalog/api/venues")
+            org = self.org_id
+            self._venues = [
+                {"id": str(v["id"]), "name": _en(v.get("name")), "slug": str(v.get("slug") or "")}
+                for v in (data if isinstance(data, list) else [])
+                if v.get("isActive", True) and (not org or v.get("ownerOrgId") in (None, org))
+            ]
+        return list(self._venues)
+
+    def movie_shows(self, movie_id: str, venue_ids: list[str]) -> list[Showtime]:
+        """Every live, upcoming show of one movie at the given branches (one request)."""
+        data = self._get(f"inventory/api/shows?movieId={movie_id}")
+        if not isinstance(data, list):
+            raise CineplexAPIError(f"Unexpected shows payload type: {type(data).__name__}")
+        today = datetime.now(DHAKA_TZ).date().isoformat()
+        wanted = set(venue_ids)
+        out: list[Showtime] = []
+        for s in data:
+            # The API ignores venueId when movieId is given: filter the branches here.
+            if s.get("venueId") not in wanted or not _is_live(s) or str(s.get("date", "")) < today:
+                continue
+            # cinema_id carries the branch id here (not the config label) so shows group by branch.
+            out.append(replace(self._to_showtime(s, hall_lookup=True), cinema_id=str(s.get("venueId"))))
         return out
 
     def seat_plan(self, show_id: str, cinema_id: str = "", date: str = "") -> SeatPlan:

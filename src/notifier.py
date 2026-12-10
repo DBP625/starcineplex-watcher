@@ -221,9 +221,10 @@ class AlertDispatcher:
         """Send immediate Telegram + ntfy alerts and spawn escalation repeats if urgent."""
         ascii_title, body, resolved_url = format_alert_message(
             event=event,
-            cinema_name=cinema_name,
+            cinema_name=event.cinema_name or cinema_name,
             group_size=group_size,
             booking_url=booking_url,
+            movie_label=(event.movie_title or "DOOMSDAY").upper(),
         )
 
         if self.dry_run:
@@ -278,7 +279,7 @@ class AlertDispatcher:
         """Fire a single non-escalating urgent test alert to verify Telegram & ntfy DND bypass."""
         title = f"TEST ALARM - {cinema_name}"
         body = (
-            f"🔔 DOOMSDAY WATCHER TEST ALERT — {cinema_name.upper()}\n\n"
+            f"🔔 MOVIE WATCHER TEST ALERT — {cinema_name.upper()}\n\n"
             "If your phone was locked and on silent/DND and this alarm rang, "
             "your urgent alert pipeline is ready for opening night."
         )

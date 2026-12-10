@@ -104,12 +104,11 @@ class TestTelegramBot(unittest.TestCase):
         self.bot.handle_update(msg("/status"))
         text = self.tg.last_text()
         self.assertIn("✅ OK", text)
-        self.assertIn("18 Dec: 3 show(s)", text)
-        self.assertIn("Best seats seen", text)
+        self.assertIn("Doomsday (on sale: 18 Dec (3))", text)
 
     def test_shows_lists_with_book_buttons(self) -> None:
         self.bot.handle_update(msg("/shows"))
-        self.assertIn("No Doomsday shows on sale yet", self.tg.last_text())
+        self.assertIn("No shows on sale for your watch list", self.tg.last_text())
         self.engine.run_once()
         self.bot.handle_update(msg("/shows"))
         payload = self.tg.sent()[-1]
@@ -129,7 +128,7 @@ class TestTelegramBot(unittest.TestCase):
     def test_seats_bad_day(self) -> None:
         self.engine.run_once()
         self.bot.handle_update(msg("/seats 31"))
-        self.assertIn("Couldn't read the day", self.tg.last_text())
+        self.assertIn("No open shows on day '31'", self.tg.last_text())
 
     def test_pause_mutes_alerts_and_resume_restores(self) -> None:
         self.bot.handle_update(msg("/pause"))

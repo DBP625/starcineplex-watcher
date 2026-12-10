@@ -28,6 +28,7 @@ class MovieConfig:
     title_match: list[str]
     exclude_match: list[str] = field(default_factory=list)
     site_movie_id: Optional[str] = None
+    title: str = ""  # display name of the default watch (e.g. "Avengers: Doomsday")
 
 
 @dataclass
@@ -156,6 +157,7 @@ def load_config(config_path: str | Path = "config.yaml", env_path: Optional[str 
         raise ValueError("movie.title_match must contain at least one keyword")
 
     movie_cfg = MovieConfig(
+        title=str(movie_raw.get("title") or "").strip(),
         title_match=title_match,
         exclude_match=[str(t).strip().lower() for t in (movie_raw.get("exclude_match") or []) if str(t).strip()],
         site_movie_id=(

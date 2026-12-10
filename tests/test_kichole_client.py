@@ -230,7 +230,7 @@ class TestWatcherRobustness(unittest.TestCase):
             src.fail = True
             self.assertEqual(engine.run_once(), [])
             self.assertFalse(engine.last_cycle_ok)
-            self.assertEqual(load_state(cfg.watch.state_file)["snapshots"]["chattogram|2026-12-18"], ["s1"])
+            self.assertEqual(load_state(cfg.watch.state_file)["snapshots"]["doomsday|chattogram|2026-12-18"], ["s1"])
 
             src.fail = False
             self.assertEqual(engine.run_once(), [], "recovery must not re-fire DROP")

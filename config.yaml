@@ -2,6 +2,8 @@
 # Based on CineAlert-BD-Teardown-and-Revised-Watcher-Spec.md
 
 movie:
+  # Default watch. Add/remove more movies from Telegram (/movies, /watch, /unwatch).
+  title: "Avengers: Doomsday"
   # "avengers" alone would also match "Avengers Endgame: Encore" (a real Star Cineplex listing).
   title_match: ["doomsday"]
   exclude_match: ["trailer", "coming soon", "teaser"]

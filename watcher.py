@@ -7,7 +7,7 @@ import logging
 import signal
 import sys
 import time
-from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 
@@ -17,13 +17,12 @@ from src.api_client import (
     SeatMapAuthRequiredError,
     matches_movie,
 )
-from src.config_loader import AppConfig, load_config
+from src.config_loader import AppConfig, MovieConfig, load_config
 from src.kichole_client import KicholeCineplexClient
 from src.telegram_bot import TelegramBot
 from src.differ import (
     diff_showtimes,
     load as load_state,
-    make_watch_key,
     mark as mark_alerted,
     record_delivery,
     save as save_state,
@@ -132,8 +131,36 @@ class HybridCineplexSource:
             self.pw.close()
 
 
+@dataclass(frozen=True)
+class WatchTarget:
+    """One movie on the watch list."""
+
+    key: str            # stable id used in state keys (movie id, or first keyword)
+    title: str
+    movie_cfg: MovieConfig
+    baseline: bool = False  # just added: record what's on sale silently, alert only on changes
+
+
+@dataclass(frozen=True)
+class Venue:
+    id: str
+    name: str           # display name, e.g. "Star Cineplex Bali Arcade, Chattogram"
+
+
+@dataclass
+class ShowGroup:
+    """Open shows of one movie at one branch on one date: the unit we diff and alert on."""
+
+    key: str
+    target: WatchTarget
+    venue: Venue
+    date: str
+    shows: list[Showtime] = field(default_factory=list)
+
+
 class WatcherEngine:
-    """Orchestrates one or many poll cycles: fetch -> filter -> score -> diff -> alert."""
+    """Orchestrates poll cycles over a watch list of movies x branches:
+    fetch -> group -> score -> diff -> alert."""
 
     def __init__(
         self,
@@ -144,17 +171,25 @@ class WatcherEngine:
         self.cfg = cfg
         self.source = source
         self.dispatcher = dispatcher
-        # False when every showtime fetch in the last cycle failed (site down, API changed, ...).
+        # False when every fetch in the last cycle failed (site down, API changed, ...).
         self.last_cycle_ok = True
         self.last_cycle_error = ""
         # Snapshot of the last cycle for the Telegram bot (/status, /shows, /seats).
         self.last_check_at: Optional[datetime] = None
-        self.last_dates: list[str] = []
-        self.last_shows: dict[str, list[Showtime]] = {}
+        self.last_groups: dict[str, ShowGroup] = {}
+        self.last_targets: list[WatchTarget] = []
+        self.last_venues: list[Venue] = []
         # Seat settings from config.yaml; /group and /pref override them via state["settings"].
         self._base_group_size = cfg.seats.group_size
         self._base_preference = cfg.seats.preference
         self.paused = False
+        self._venue_cache: Optional[list[dict[str, str]]] = None
+
+    # ------------------------------------------------------------ capabilities
+    @property
+    def multi_branch(self) -> bool:
+        """True for the starcineplex.com API (any movie, any branch)."""
+        return hasattr(self.source, "movie_shows")
 
     def is_past_watch_until(self, now: Optional[datetime] = None) -> bool:
         cutoff = self.cfg.watch.watch_until
@@ -167,25 +202,149 @@ class WatcherEngine:
             current = current.replace(tzinfo=timezone.utc)
         return current > cutoff
 
-    def _collect_dates(self) -> tuple[list[str], Optional[str]]:
-        dates = list(dict.fromkeys(self.cfg.watch.dates))
-        discovered_movie_id = self.cfg.movie.site_movie_id
+    # -------------------------------------------------------- watch list / branches
+    def default_watch(self) -> dict[str, Any]:
+        m = self.cfg.movie
+        title = m.title or (m.title_match[0].title() if m.title_match else "Movie")
+        return {"movie_id": m.site_movie_id, "title": title, "match": list(m.title_match)}
 
+    def watches(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+        w = (state.get("settings") or {}).get("watches")
+        return [dict(x) for x in w] if isinstance(w, list) else [self.default_watch()]
+
+    def targets(self, state: dict[str, Any]) -> list[WatchTarget]:
+        out: list[WatchTarget] = []
+        for w in self.watches(state):
+            mid = str(w["movie_id"]) if w.get("movie_id") else None
+            match = [str(k).lower() for k in (w.get("match") or []) if str(k).strip()]
+            if not mid and not match:
+                continue
+            mc = MovieConfig(
+                title_match=match,
+                exclude_match=self.cfg.movie.exclude_match,
+                site_movie_id=mid,
+                title=str(w.get("title") or ""),
+            )
+            out.append(
+                WatchTarget(
+                    key=(mid or match[0]).lower(),
+                    title=mc.title or match[0].title(),
+                    movie_cfg=mc,
+                    baseline=bool(w.get("baseline")),
+                )
+            )
+        return out
+
+    def all_venues(self) -> list[dict[str, str]]:
+        """Every branch the source knows ([] for single-cinema sources)."""
+        if not self.multi_branch:
+            return []
+        if self._venue_cache is None:
+            self._venue_cache = self.source.venues()  # type: ignore[attr-defined]
+        return list(self._venue_cache)
+
+    def default_venue_ids(self) -> list[str]:
+        if not self.multi_branch:
+            return [self.cfg.watch.cinema_id]
+        return [self.source.venue_id()]  # type: ignore[attr-defined]
+
+    def venue_ids(self, state: dict[str, Any]) -> list[str]:
+        v = (state.get("settings") or {}).get("venues")
+        return [str(x) for x in v] if isinstance(v, list) and v else self.default_venue_ids()
+
+    def venues(self, state: dict[str, Any]) -> list[Venue]:
+        ids = self.venue_ids(state)
+        if not self.multi_branch:
+            return [Venue(id=self.cfg.watch.cinema_id, name=self.cfg.watch.cinema_name)]
+        try:
+            names = {v["id"]: v["name"] for v in self.all_venues()}
+        except Exception as exc:
+            logger.warning("Branch list unavailable (%s)", exc)
+            names = {}
+        default_id = self.default_venue_ids()[0]
+        out = []
+        for vid in ids:
+            if vid == default_id and not names.get(vid):
+                name = self.cfg.watch.cinema_name
+            else:
+                name = f"Star Cineplex {names.get(vid, vid)}"
+            out.append(Venue(id=vid, name=name))
+        return out
+
+    def catalog(self) -> list[MovieListing]:
+        if hasattr(self.source, "catalog"):
+            return self.source.catalog()  # type: ignore[attr-defined]
+        return self.source.movies()
+
+    # ----------------------------------------------------------------- fetching
+    def _date_allowed(self, date: str) -> bool:
+        return self.cfg.watch.wildcard_first_available or date in self.cfg.watch.dates
+
+    def _fetch_groups(self, target: WatchTarget, venues: list[Venue]) -> tuple[dict[str, ShowGroup], set[str]]:
+        """Current open shows of `target`, grouped per (branch, date).
+
+        Returns (groups, keys_to_skip). Raises if nothing at all could be fetched.
+        """
+        by_id = {v.id: v for v in venues}
+        groups: dict[str, ShowGroup] = {}
+
+        def add(show: Showtime, venue: Venue, date: str) -> None:
+            key = _group_key(target, venue, date)
+            groups.setdefault(key, ShowGroup(key=key, target=target, venue=venue, date=date)).shows.append(show)
+
+        if self.multi_branch:
+            ids = [target.movie_cfg.site_movie_id] if target.movie_cfg.site_movie_id else [
+                m.movie_id for m in self.catalog() if m.movie_id and matches_movie(m.title, target.movie_cfg, m.movie_id)
+            ]
+            for mid in ids:
+                for show in self.source.movie_shows(mid, list(by_id)):  # type: ignore[attr-defined]
+                    venue = by_id.get(show.cinema_id)
+                    if venue and self._date_allowed(show.date):
+                        add(show, venue, show.date)
+            for g in groups.values():
+                g.shows = _sorted_shows(g.shows)
+            return groups, set()
+
+        # Single-cinema sources (generic JSON / Playwright / mock): per-date queries.
+        venue = venues[0]
+        dates = list(dict.fromkeys(self.cfg.watch.dates))
+        movie_id = target.movie_cfg.site_movie_id
         if self.cfg.watch.wildcard_first_available:
             try:
                 listings = self.source.movies()
             except Exception as exc:
-                logger.warning("Skipping movie wildcard date lookup (%s)", exc)
+                logger.warning("Skipping wildcard date lookup (%s)", exc)
                 listings = []
             for m in listings:
-                if matches_movie(m.title, self.cfg.movie, m.movie_id):
-                    if not discovered_movie_id and m.movie_id:
-                        discovered_movie_id = m.movie_id
-                    for d in m.available_dates:
-                        if d not in dates:
-                            dates.append(d)
-        return dates, discovered_movie_id
+                if matches_movie(m.title, target.movie_cfg, m.movie_id):
+                    movie_id = movie_id or m.movie_id
+                    dates += [d for d in m.available_dates if d not in dates]
 
+        failed: set[str] = set()
+        seen: set[str] = set()
+        last_exc: Optional[Exception] = None
+        for d in dates:
+            try:
+                shows = self.source.showtimes(cinema_id=venue.id, date=d, movie_id=movie_id)
+            except Exception as exc:
+                logger.error("Failed fetching showtimes for (%s, %s): %s", venue.id, d, exc)
+                failed.add(_group_key(target, venue, d))
+                last_exc = exc
+                continue
+            for show in shows:
+                show_date = show.date or d
+                if show.show_id in seen or not matches_movie(show.title, target.movie_cfg, show.movie_id):
+                    continue
+                if self._date_allowed(show_date):
+                    seen.add(show.show_id)
+                    add(show, venue, show_date)
+        if dates and len(failed) == len(dates) and last_exc is not None:
+            raise last_exc
+        for g in groups.values():
+            g.shows = _sorted_shows(g.shows)
+        return groups, failed
+
+    # ------------------------------------------------------------------- scoring
     def _evaluate_best_seats(
         self,
         showtimes: list[Showtime],
@@ -231,143 +390,140 @@ class WatcherEngine:
             return showtimes[0], None, "no_group"
         return showtimes[0], None, "unavailable"
 
+    # ------------------------------------------------------------------- cycle
     def run_once(self) -> list[DiffEvent]:
-        """Execute a single poll cycle across configured + wildcard dates."""
+        """One poll cycle across every watched movie at every selected branch."""
         state = load_state(self.cfg.watch.state_file)
         self._apply_settings(state)
-        dates, movie_id = self._collect_dates()
-        cinema_id = self.cfg.watch.cinema_id
+        targets = self.targets(state)
+        try:
+            venues = self.venues(state)
+        except Exception as exc:
+            logger.error("Could not resolve branches: %s", exc)
+            self.last_cycle_ok, self.last_cycle_error = False, str(exc)
+            self.last_check_at = datetime.now(timezone.utc)
+            return []
+        venue_by_id = {v.id: v for v in venues}
 
-        # Collect matching showtimes grouped by actual show date (supports wildcard date responses)
-        grouped: dict[str, dict[str, Showtime]] = defaultdict(dict)
-        failed_dates: set[str] = set()
-        for d in dates:
+        groups: dict[str, ShowGroup] = {}
+        skip: set[str] = set()
+        failed_targets: set[str] = set()
+        errors: list[str] = []
+        for t in targets:
             try:
-                shows = self.source.showtimes(cinema_id=cinema_id, date=d, movie_id=movie_id)
+                found, failed_keys = self._fetch_groups(t, venues)
             except Exception as exc:
-                logger.error("Failed fetching showtimes for (%s, %s): %s", cinema_id, d, exc)
-                failed_dates.add(d)
-                self.last_cycle_error = str(exc)
+                logger.error("Failed fetching shows for %s: %s", t.title, exc)
+                failed_targets.add(t.key)
+                errors.append(str(exc))
                 continue
+            groups.update(found)
+            skip |= failed_keys
+            # Keys seen before that have no shows now: diff them to empty (shows ended/cancelled).
+            for key in state.get("snapshots", {}):
+                parts = key.rsplit("|", 2)
+                if len(parts) == 3 and parts[0] == t.key and key not in found and key not in failed_keys:
+                    venue = venue_by_id.get(parts[1])
+                    if venue is not None:
+                        groups[key] = ShowGroup(key=key, target=t, venue=venue, date=parts[2])
 
-            for show in shows:
-                if not matches_movie(show.title, self.cfg.movie, show.movie_id):
-                    continue
-                target_date = show.date or d
-                if not self.cfg.watch.wildcard_first_available and target_date not in self.cfg.watch.dates:
-                    continue
-                grouped[target_date][show.show_id] = show
-
-        self.last_cycle_ok = not dates or len(failed_dates) < len(dates)
-        if self.last_cycle_ok:
-            self.last_cycle_error = ""
+        self.last_cycle_ok = not targets or len(failed_targets) < len(targets)
+        self.last_cycle_error = "" if self.last_cycle_ok else (errors[-1] if errors else "")
         self.last_check_at = datetime.now(timezone.utc)
-        self.last_dates = list(dates)
-        shows_now = {d: _sorted_shows(m.values()) for d, m in grouped.items()}
-        # Keep the previous list for dates whose fetch failed this time.
-        self.last_shows = {
-            d: shows_now.get(d, []) if d not in failed_dates else self.last_shows.get(d, [])
-            for d in set(dates) | set(shows_now)
-        }
+        self.last_targets, self.last_venues = targets, venues
+        # Keep the previous snapshot for movies whose fetch failed this time.
+        kept = {k: g for k, g in self.last_groups.items() if g.target.key in failed_targets}
+        self.last_groups = {**kept, **{k: g for k, g in groups.items() if k not in skip and g.shows}}
 
         events: list[DiffEvent] = []
         state_dirty = False
-
-        # Ensure dates with empty snapshots are still processed cleanly.
-        # A failed fetch is NOT "zero shows": skip it so the snapshot isn't wiped.
-        all_dates = sorted((set(dates) | set(grouped.keys())) - failed_dates)
-        for d in all_dates:
-            show_map = grouped.get(d, {})
-            shows_for_date = list(show_map.values())
-            watch_key = make_watch_key(cinema_id, d)
-
-            # Respect keep_watching_after_drop=False if already alerted on this key
-            if not self.cfg.watch.keep_watching_after_drop and watch_key in state.get("alerted", {}):
+        for key in sorted(groups):
+            if key in skip:
+                continue  # a failed fetch is NOT "zero shows": don't wipe the snapshot
+            g = groups[key]
+            if not self.cfg.watch.keep_watching_after_drop and key in state.get("alerted", {}):
                 continue
-
-            prev_ids = list(state.get("snapshots", {}).get(watch_key, []))
-            curr_ids = sorted(show_map.keys())
-            event_type, added_ids = diff_showtimes(state, watch_key, curr_ids)
+            show_map = {s.show_id: s for s in g.shows}
+            prev_ids = list(state.get("snapshots", {}).get(key, []))
+            curr_ids = sorted(show_map)
+            event_type, added_ids = diff_showtimes(state, key, curr_ids)
             if curr_ids != prev_ids:
                 state_dirty = True
+            if not curr_ids:
+                state["snapshots"].pop(key, None)  # keep state small once a date is over
+            if g.target.baseline:
+                continue  # newly watched movie: what's already on sale is the baseline
 
             if event_type in ("DROP", "NEW_SHOWTIME"):
-                target_shows = [show_map[sid] for sid in added_ids if sid in show_map]
-                featured, rec, map_status = self._evaluate_best_seats(target_shows)
+                new_shows = [show_map[sid] for sid in added_ids if sid in show_map]
+                featured, rec, map_status = self._evaluate_best_seats(new_shows)
                 if rec is not None:
-                    # Record baseline/improved best score without triggering duplicate SEAT_IMPROVED
-                    seat_improved(
-                        state,
-                        watch_key,
-                        rec.best.score,
-                        self.cfg.seats.alert_if_better_by,
-                        block_label=rec.best.label,
-                        allow_initial_alert=False,
-                    )
-                event = DiffEvent(
-                    event_type=event_type,
-                    watch_key=watch_key,
-                    cinema_id=cinema_id,
-                    date=d,
-                    showtimes=tuple(target_shows),
-                    all_open_showtimes=tuple(shows_for_date),
-                    recommendation=rec,
-                    featured_showtime=featured,
-                    seat_map_status=map_status,
-                )
+                    # Record baseline without triggering a duplicate SEAT_IMPROVED later.
+                    seat_improved(state, key, rec.best.score, self.cfg.seats.alert_if_better_by,
+                                  block_label=rec.best.label, allow_initial_alert=False)
+                event = self._event(g, event_type, tuple(new_shows), rec, featured, map_status)
                 events.append(event)
                 delivery = self._send(event)
-                mark_alerted(state, watch_key)
-                record_delivery(
-                    state,
-                    event_type=event_type,
-                    watch_key=watch_key,
-                    channels=delivery,
-                    summary=rec.best.label if rec else map_status,
-                )
+                mark_alerted(state, key)
+                record_delivery(state, event_type=event_type, watch_key=key, channels=delivery,
+                                summary=rec.best.label if rec else map_status)
                 state_dirty = True
 
-            elif shows_for_date and self.cfg.watch.keep_watching_after_drop and self.cfg.endpoints.seat_map_public:
-                # Steady-state poll: check if cancellations opened a significantly better 3-seat block
-                prev_best = state.get("best_seat", {}).get(watch_key)
-                featured, rec, map_status = self._evaluate_best_seats(shows_for_date)
+            elif g.shows and self.cfg.watch.keep_watching_after_drop and self.cfg.endpoints.seat_map_public:
+                # Steady state: did cancellations open a clearly better block?
+                prev_best = state.get("best_seat", {}).get(key)
+                featured, rec, map_status = self._evaluate_best_seats(g.shows)
                 if rec is not None:
-                    improved = seat_improved(
-                        state,
-                        watch_key,
-                        rec.best.score,
-                        self.cfg.seats.alert_if_better_by,
-                        block_label=rec.best.label,
-                        allow_initial_alert=False,
-                    )
+                    improved = seat_improved(state, key, rec.best.score, self.cfg.seats.alert_if_better_by,
+                                             block_label=rec.best.label, allow_initial_alert=False)
                     state_dirty = True
                     if improved:
-                        event = DiffEvent(
-                            event_type="SEAT_IMPROVED",
-                            watch_key=watch_key,
-                            cinema_id=cinema_id,
-                            date=d,
-                            showtimes=(featured,) if featured else tuple(shows_for_date),
-                            all_open_showtimes=tuple(shows_for_date),
-                            recommendation=rec,
-                            featured_showtime=featured,
-                            seat_map_status=map_status,
-                            previous_best_score=prev_best,
-                        )
+                        event = self._event(g, "SEAT_IMPROVED", (featured,) if featured else tuple(g.shows),
+                                            rec, featured, map_status, previous_best=prev_best)
                         events.append(event)
                         delivery = self._send(event)
-                        mark_alerted(state, watch_key)
-                        record_delivery(
-                            state,
-                            event_type="SEAT_IMPROVED",
-                            watch_key=watch_key,
-                            channels=delivery,
-                            summary=f"{rec.best.label} ({rec.best.score}/100)",
-                        )
+                        mark_alerted(state, key)
+                        record_delivery(state, event_type="SEAT_IMPROVED", watch_key=key, channels=delivery,
+                                        summary=f"{rec.best.label} ({rec.best.score}/100)")
+
+        # Baselines are recorded for movies fetched OK this cycle; clear their flag.
+        done = {t.key for t in targets if t.baseline and t.key not in failed_targets}
+        if done:
+            settings = state.setdefault("settings", {})
+            settings["watches"] = [
+                {k: v for k, v in w.items() if k != "baseline"} if _watch_key(w) in done else w
+                for w in self.watches(state)
+            ]
+            state_dirty = True
 
         if state_dirty:
             save_state(state, self.cfg.watch.state_file)
         return events
+
+    def _event(
+        self,
+        g: ShowGroup,
+        event_type: str,
+        shows: tuple[Showtime, ...],
+        rec: Optional[SeatRecommendation],
+        featured: Optional[Showtime],
+        map_status: str,
+        previous_best: Optional[float] = None,
+    ) -> DiffEvent:
+        return DiffEvent(
+            event_type=event_type,
+            watch_key=g.key,
+            cinema_id=g.venue.id,
+            date=g.date,
+            showtimes=shows,
+            all_open_showtimes=tuple(g.shows),
+            recommendation=rec,
+            featured_showtime=featured,
+            seat_map_status=map_status,
+            previous_best_score=previous_best,
+            movie_title=g.target.title,
+            cinema_name=g.venue.name,
+        )
 
     def _apply_settings(self, state: dict[str, Any]) -> None:
         settings = state.get("settings") or {}
@@ -377,37 +533,56 @@ class WatcherEngine:
 
     def _send(self, event: DiffEvent) -> dict[str, Any]:
         if self.paused:
-            logger.info("Alerts paused (/pause) — %s for %s not sent", event.event_type, event.date)
+            logger.info("Alerts paused (/pause) — %s for %s %s not sent", event.event_type, event.movie_title, event.date)
             return {"muted": True}
         return self.dispatcher.dispatch(
             event=event,
-            cinema_name=self.cfg.watch.cinema_name,
+            cinema_name=event.cinema_name or self.cfg.watch.cinema_name,
             group_size=self.cfg.seats.group_size,
             booking_url=self.cfg.endpoints.booking_url,
             escalate=True,
         )
 
     def live_seat_report(
-        self, date: Optional[str] = None, max_shows: int = 8
-    ) -> tuple[Optional[str], list[tuple[Showtime, Optional[SeatRecommendation], str]]]:
-        """Fetch seat maps now for open shows on `date` (default: earliest date with shows)."""
-        if date is None:
-            date = next((d for d in sorted(self.last_shows) if self.last_shows[d]), None)
-        shows = self.last_shows.get(date or "", [])[:max_shows]
-        report: list[tuple[Showtime, Optional[SeatRecommendation], str]] = []
-        for show in shows:
-            try:
-                plan = self.source.seat_plan(show_id=show.show_id, cinema_id=show.cinema_id, date=show.date)
-            except SeatMapAuthRequiredError:
-                report.append((show, None, "private"))
-                continue
-            except Exception as exc:
-                logger.warning("Seat plan fetch failed for show %s: %s", show.show_id, exc)
-                report.append((show, None, "unavailable"))
-                continue
-            rec = recommend_seats(plan, self.cfg.seats)
-            report.append((show, rec, "ok" if rec else "no_group"))
+        self, date: Optional[str] = None, movie: Optional[str] = None, max_shows: int = 8
+    ) -> tuple[Optional[str], list[tuple[ShowGroup, Showtime, Optional[SeatRecommendation], str]]]:
+        """Fetch seat maps now for open shows (filtered by movie text and/or date).
+
+        Default date: the earliest date that has open shows after the movie filter.
+        """
+        groups = [g for g in self.last_groups.values() if g.shows]
+        if movie:
+            needle = movie.lower()
+            groups = [g for g in groups if needle in g.target.title.lower()]
+        if date is None and groups:
+            date = min(g.date for g in groups)
+        groups = sorted((g for g in groups if g.date == date), key=lambda g: (g.target.title, g.venue.name))
+        report: list[tuple[ShowGroup, Showtime, Optional[SeatRecommendation], str]] = []
+        for g in groups:
+            for show in g.shows:
+                if len(report) >= max_shows:
+                    return date, report
+                try:
+                    plan = self.source.seat_plan(show_id=show.show_id, cinema_id=show.cinema_id, date=show.date)
+                except SeatMapAuthRequiredError:
+                    report.append((g, show, None, "private"))
+                    continue
+                except Exception as exc:
+                    logger.warning("Seat plan fetch failed for show %s: %s", show.show_id, exc)
+                    report.append((g, show, None, "unavailable"))
+                    continue
+                rec = recommend_seats(plan, self.cfg.seats)
+                report.append((g, show, rec, "ok" if rec else "no_group"))
         return date, report
+
+
+def _watch_key(w: dict[str, Any]) -> str:
+    match = [str(k).lower() for k in (w.get("match") or []) if str(k).strip()]
+    return str(w.get("movie_id") or (match[0] if match else "")).lower()
+
+
+def _group_key(target: WatchTarget, venue: Venue, date: str) -> str:
+    return f"{target.key}|{venue.id.lower()}|{date}"
 
 
 def _sorted_shows(shows: Any) -> list[Showtime]:

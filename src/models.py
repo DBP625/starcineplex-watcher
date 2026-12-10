@@ -108,7 +108,7 @@ class DiffEvent:
     """State change detected between polls."""
 
     event_type: str  # "DROP" | "NEW_SHOWTIME" | "SEAT_IMPROVED"
-    watch_key: str   # e.g. "chattogram|2026-12-18"
+    watch_key: str   # e.g. "<movie_id>|<branch_id>|2026-12-18"
     cinema_id: str
     date: str
     showtimes: tuple[Showtime, ...]
@@ -117,3 +117,5 @@ class DiffEvent:
     featured_showtime: Optional[Showtime] = None
     seat_map_status: str = "ok"  # "ok" | "private" | "unavailable" | "no_group"
     previous_best_score: Optional[float] = None
+    movie_title: str = ""        # e.g. "Avengers: Doomsday" (alert headline)
+    cinema_name: str = ""        # e.g. "Star Cineplex Bali Arcade, Chattogram"
