@@ -1,121 +1,105 @@
-# Doomsday Watcher — Star Cineplex Chattogram
+# Star Cineplex Ticket Watcher
 
-60-second ticket drop watcher + weighted **3-seat back-row recommendation engine** for Star Cineplex Chattogram (Bali Arcade), built from `CineAlert-BD-Teardown-and-Revised-Watcher-Spec.md`.
+A personal Telegram bot that watches **any movie at any Star Cineplex branch** (Bangladesh) and alerts you the minute tickets go on sale, with the best seats already picked and a one-tap **Book** link.
+
+It checks every 60 seconds, runs free on GitHub Actions (no PC needed) and is controlled from Telegram. It started as a watcher for *Avengers: Doomsday* at Bali Arcade, Chattogram, which is still the default watch.
+
+> **One copy per person.** The bot answers only its owner's Telegram chat. Fork the repository and run your own copy instead of sharing one bot. Booking and payment stay manual: the bot never touches your account.
 
 ## What It Does
 
-- **JSON-first + Playwright Fallback:** Hits Star Cineplex JSON endpoints (~1s/cycle) when configured; automatically falls back to headless Chromium (`PlaywrightCineplexClient`) with XHR JSON interception and DOM extraction if endpoints aren't set or break.
-- **Precision Watch Key:** Tracks `(movie, cinema_id, date)` with `wildcard_first_available: true` so a surprise early preview date isn't missed.
-- **Three Alert Triggers (`state.json`):**
-  1. `DROP` — Tickets first become bookable for a date.
-  2. `NEW_SHOWTIME` — Second-wave hall/showtime added later.
-  3. `SEAT_IMPROVED` — A cancellation or fresh hall opens a 3-seat contiguous block scoring `6+` points higher than the previous best.
-- **Seat Scoring Edge:** Scores all contiguous `group_size` (3) blocks using `row (0.50)`, `center (0.35)`, `edge_penalty (0.10)`, `row_space (0.05)`, and `avoid_last_row: true`, returning the best block + 2 non-overlapping backups.
-- **Wake-Through-Silent Alerts:** Sends rich Telegram alert (`[ Book now ]` button) + `ntfy` urgent DND-bypass alarm with a 4-round non-blocking escalation loop (`t+0, +3m, +6m, +9m`).
+- **Watch list from Telegram:** `/movies` lists every now-showing and coming-soon movie; tap to watch. Pick any of the 9 branches with `/branch`.
+- **Three alerts per movie, branch and date:**
+  1. `DROP`: tickets open for the first time.
+  2. `NEW_SHOWTIME`: a new show or hall is added later.
+  3. `SEAT_IMPROVED`: cancellations open a seat block more than 6 points better than the best seen.
+- **Best seats picked for you:** scores every block of `group_size` seats side by side (row 50%, centre 35%, aisle/edge 10%, row spacing 5%; the back wall row is avoided) and sends the best block plus 2 backups.
+- **Hard-to-miss alerts:** a Telegram message with **Book** and 🔕 buttons, plus an ntfy alarm that can ring through Silent / Do Not Disturb and repeats at 0, 3, 6 and 9 minutes until you silence it.
+- **No false alarms:** a movie already on sale when you add it is recorded silently; you're alerted only for new showtimes and better seats.
+- **Health notices:** if the site can't be reached for 5 checks in a row you get a "watcher is BLIND" notice, and another when it recovers.
 
-## Quickstart
+## Telegram Commands
 
-### 1. Configure Secrets
+| Command | What it does |
+|---|---|
+| `/movies` | Every Star Cineplex movie; tap ➕ to watch, ✅ to stop |
+| `/watch <name>` / `/unwatch <name>` | e.g. `/watch dune` (part of the name is enough) |
+| `/list` | Your watch list, what's on sale, your branches |
+| `/branch` | Tap branches to add/remove (default: Bali Arcade, Chattogram) |
+| `/shows [movie]` | Open showtimes with **Book** buttons |
+| `/seats [day] [movie]` | Live best seats, e.g. `/seats`, `/seats 18`, `/seats 18 dune` |
+| `/status` | Last check, health, watch list, branches, settings |
+| `/stop` or the 🔕 button | Silence a repeating alarm |
+| `/pause` / `/resume` | Mute / unmute alerts (watching continues) |
+| `/group N` | Seats needed side by side (1–10) |
+| `/pref back\|middle\|front` | Where in the hall you prefer to sit |
 
-Copy `.env.example` to `.env` and fill in your Telegram bot credentials and private `ntfy` topic:
+Settings and the watch list are saved in `state.json` and survive restarts. Commands sent while no watcher is running are ignored after 10 minutes; resend them.
+
+## Set Up Your Own Copy (GitHub only, no PC)
+
+You need a GitHub account, Telegram and (optionally) the ntfy app.
+
+1. **Create a bot:** in Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot` and copy the **bot token**.
+2. **Get your chat ID:** send `/start` to your new bot, then message [@userinfobot](https://t.me/userinfobot); it replies with your numeric ID.
+3. **Phone alarm (optional, recommended):** install **ntfy**, subscribe to a long random topic name (e.g. `tickets-9x4m2k7p3q`) and allow it to override Do Not Disturb. Anyone who knows the topic can read it, so keep it random.
+4. **Fork** this repository (keep it **public**: public repos get free Actions minutes).
+5. In your fork: **Settings → Secrets and variables → Actions → New repository secret**. Add:
+   - `TELEGRAM_BOT_TOKEN`
+   - `TELEGRAM_CHAT_ID`
+   - `NTFY_TOPIC` (optional)
+6. **Actions** tab → enable workflows → **Doomsday Watcher** (left sidebar) → **Run workflow**.
+7. After about a minute, send `/movies` to your bot.
+
+Each run checks every 60 seconds for about 5.5 hours; a new run is queued every hour and starts when the previous one ends. To stop: **Actions → Doomsday Watcher → ⋯ → Disable workflow**.
+
+### Updating the code
+
+After you push changes, the running job keeps its old code. To switch now, **cancel** the running run, then start a new one from **Doomsday Watcher → Run workflow**. Don't use **Re-run jobs**: it re-runs the old code.
+
+Run only **one** copy per bot (GitHub *or* PC, not both): two copies split your Telegram messages and alert twice.
+
+## Run on a PC Instead
 
 ```powershell
-Copy-Item .env.example .env
+pip install -r requirements.txt
+Copy-Item .env.example .env   # fill in TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, NTFY_TOPIC
+python watcher.py --test-alert   # phone should ring; Telegram gets a test message
+python watcher.py                # watch until Ctrl+C
 ```
 
-On your phone:
-1. Install **ntfy** (Play Store / App Store).
-2. Subscribe to your long random `NTFY_TOPIC` (e.g., `doomsday-ctg-9x4m2k7p`).
-3. Set that topic's notification channel to **override Silent / Do Not Disturb**.
+Useful flags:
 
-### 2. Test Alerts Immediately
+| Flag | Effect |
+|---|---|
+| `--once` | One check, then exit (exit code 1 if nothing could be fetched) |
+| `--dry-run` | Print alerts instead of sending (uses `state.dryrun.json`) |
+| `--mock` | Use built-in fake data (uses `state.mock.json`) |
+| `--max-runtime-minutes N` | Stop after N minutes (used by GitHub Actions) |
 
-Verify that your locked, silenced phone rings:
+## Configuration (`config.yaml`)
 
-```powershell
-python watcher.py --test-alert
-```
+- `movie`: the default watch (title, match words, `site_movie_id`). More movies are added from Telegram.
+- `watch`: check interval, optional fixed dates, `wildcard_first_available` (alert on any date), `watch_until`.
+- `seats`: `group_size`, `preference`, score weights, `alert_if_better_by` (default 6 points).
+- `alerts`: channels, escalation timing, `telegram_commands` (turn the bot's commands off with `false`).
+- `endpoints.kichole`: API base, organisation and default branch (Bali Arcade).
 
-Verify the full pipeline & seat scorer with mock data (no real alerts sent):
+## How It Works
 
-```powershell
-python watcher.py --mock --once --dry-run
-```
-
-Mock and dry-run modes write `state.mock.json` / `state.dryrun.json`, never the real `state.json`.
-
-### 3. Data Source (no setup needed)
-
-Star Cineplex moved to **starcineplex.com** (the old `ticket.cineplexbd.com` redirects there). It is backed by a public JSON API at `api.kichole.com`, which `endpoints.provider: "kichole"` uses out of the box:
+starcineplex.com is backed by a JSON API at `api.kichole.com`; no browser is needed.
 
 | Purpose | Endpoint |
 |---|---|
 | Movie catalogue | `catalog/api/movies?listing=active&orgId=…` |
-| Shows for Bali Arcade on a date | `inventory/api/shows?venueId=…&date=YYYY-MM-DD` |
-| All shows of Doomsday (wildcard dates) | `inventory/api/shows?movieId=…` (filtered to Bali Arcade client-side) |
+| Branches | `catalog/api/venues` |
+| All shows of a movie (every branch) | `inventory/api/shows?movieId=…` (filtered to your branches) |
 | Live seat status | `inventory/api/shows/{show_id}/availability` |
-| Booking deep link in alerts | `https://starcineplex.com/shows/{show_id}/seats` |
+| Booking link in alerts | `https://starcineplex.com/shows/{show_id}/seats` |
 
-Avengers: Doomsday is already in the catalogue (`site_movie_id` in `config.yaml`), listed for release **16 Dec 2026**. One cycle makes ~8 small requests.
+Each cycle makes one request per watched movie, plus seat-map requests only for new or open shows. This is an unofficial use of Star Cineplex's site API: keep the 60-second interval, and expect to update the client if the site changes.
 
-Verify against live data (prints, sends nothing, uses `state.dryrun.json`):
-
-```powershell
-python watcher.py --once --dry-run
-```
-
-It exits with code 1 if no data could be fetched. In loop mode, `watch.health_alert_after_failures` (default 5) sends a phone notice when the watcher goes blind, and another when it recovers.
-
-*Legacy:* `provider: "generic"` + `python watcher.py --sniff` still works for capturing endpoints by hand (needs `playwright install chromium`).
-
-### 4. Run the 60-Second Watcher
-
-```powershell
-python watcher.py
-```
-
-Press `Ctrl+C` at any time for clean shutdown.
-
-## Telegram Commands
-
-While the watcher runs, the bot answers **your** chat (other chats are ignored), usually within a few seconds:
-
-| Command | What it does |
-|---|---|
-| `/movies` | Every Star Cineplex movie, tap ➕/✅ to watch or unwatch |
-| `/watch <name>` / `/unwatch <name>` | e.g. `/watch dune` |
-| `/list` | Your watch list and what's on sale |
-| `/branch` | Pick cinemas (all 9 branches; default Bali Arcade, Chattogram) |
-| `/status` | Last check, health, watch list, branches, settings |
-| `/shows [movie]` | Open showtimes with **Book** buttons |
-| `/seats [day] [movie]` | Live best-seat check, e.g. `/seats 18` or `/seats dune` |
-| `/stop` or the 🔕 button on an alert | Silence a repeating alarm |
-| `/pause` / `/resume` | Mute or unmute ticket alerts (watching continues) |
-| `/group N` | Number of seats together (1–10) |
-| `/pref back\|middle\|front` | Seat-zone preference |
-
-A movie you add that is **already on sale** doesn't ring the alarm: what's on sale becomes its baseline, and you're alerted only for new showtimes and better seats (`/shows` lists the current ones). Coming-soon movies alert the moment tickets open.
-
-The watch list, branches, `/pause`, `/group` and `/pref` are saved in `state.json`, so they survive restarts and GitHub runs. Run only **one** watcher at a time (PC or GitHub, not both): two copies would split your Telegram messages between them and alert you twice. Turn the bot off with `alerts.telegram_commands: false`.
-
-## Run 24/7 on GitHub Actions (no PC needed)
-
-`.github/workflows/watcher.yml` runs the watcher on GitHub's servers. Each run polls every 60s for about 5.5 hours. A new run is queued every hour and starts as soon as the previous one ends. `state.json` carries over between runs, so each drop is alerted only once.
-
-1. Create a **public** repository on github.com (public repos get unlimited free Actions minutes). Don't add a README.
-2. Push this folder (`.env` and `state*.json` are git-ignored, so your secrets stay local):
-   ```powershell
-   git init -b main
-   git add .
-   git commit -m "Doomsday watcher"
-   git remote add origin https://github.com/<you>/<repo>.git
-   git push -u origin main
-   ```
-3. Repo → **Settings → Secrets and variables → Actions → New repository secret**. Add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and `NTFY_TOPIC` (the same values as in your `.env`).
-4. Repo → **Actions** tab → enable workflows → **Doomsday Watcher → Run workflow**. Later runs start automatically every hour.
-5. Once you have your tickets: **Actions → Doomsday Watcher → ⋯ → Disable workflow**.
-
-Logs for each check are under the Actions tab. If the watcher can't reach the site for 5 cycles in a row, you get a "watcher is BLIND" notice on your phone.
+*Legacy:* `endpoints.provider: "generic"` with `python watcher.py --sniff` and Playwright (`playwright install chromium`) is kept for other sites.
 
 ## Running Tests
 
