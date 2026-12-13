@@ -51,7 +51,7 @@ You need a GitHub account, Telegram and (optionally) the ntfy app.
 6. **Actions** tab → enable workflows → **Star Cineplex Watcher** (left sidebar) → **Run workflow**.
 7. After about a minute, send `/movies` to your bot.
 
-Each run checks every 60 seconds for about 5.5 hours; a new run is queued every hour and starts when the previous one ends. To stop: **Actions → Star Cineplex Watcher → ⋯ → Disable workflow**.
+Each run checks every 60 seconds for about 5.5 hours; ten minutes in, it queues the next run, which starts when the current one ends. The hourly schedule is only a backup, because GitHub often skips scheduled runs. To stop for good: **Actions → Star Cineplex Watcher → ⋯ → Disable workflow**, then cancel the running and queued runs. Cancelling alone just starts the queued run.
 
 ### Updating the code
 

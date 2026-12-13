@@ -2,8 +2,11 @@
 #
 # How continuity works:
 #   * Each job polls every 60s for ~5h40m, then exits cleanly (jobs are capped at 6h).
-#   * The cron below queues a run every hour. `concurrency` lets only ONE run execute and keeps
-#     one queued, so the queued run starts the moment the current one finishes.
+#   * Ten minutes in, each run queues the next one. `concurrency` lets only ONE run execute and
+#     keeps one queued, so the queued run starts the moment the current one finishes.
+#   * A run that ends within ten minutes (bad config, past watch_until) queues nothing, so a
+#     broken setup can't restart itself in a tight loop.
+#   * The hourly cron is only a backup: GitHub often skips or delays scheduled runs.
 #   * state.json is carried between runs with actions/cache, so a drop is alerted once, not
 #     once per run.
 #
@@ -26,6 +29,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write   # lets a run queue the next one
 
 jobs:
   watch:
@@ -39,6 +43,8 @@ jobs:
       TZ: Asia/Dhaka
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # latest code, even if this run was queued hours ago
 
       - name: Check secrets
         run: |
@@ -67,7 +73,23 @@ jobs:
           restore-keys: watcher-state-
 
       - name: Watch (about 5h30m)
-        run: python watcher.py --max-runtime-minutes 330
+        env:
+          QUEUE_TOKEN: ${{ github.token }}
+        run: |
+          (
+            sleep 600
+            for attempt in 1 2 3 4 5; do
+              if GH_TOKEN="$QUEUE_TOKEN" gh workflow run watcher.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; then
+                echo "Next run queued"
+                exit 0
+              fi
+              sleep 60
+            done
+            echo "::warning::Could not queue the next run; relying on the hourly schedule"
+          ) &
+          queue_pid=$!
+          trap 'kill "$queue_pid" 2>/dev/null || true' EXIT
+          env -u QUEUE_TOKEN python watcher.py --max-runtime-minutes 330
 
       - name: Ensure state file exists
         if: always()
