@@ -1,7 +1,7 @@
 # Runs Star Cineplex Watcher 24/7 on GitHub's servers — no PC needed.
 #
 # How continuity works:
-#   * Each job polls every 60s for ~5h40m, then exits cleanly (jobs are capped at 6h).
+#   * Each job polls every 30s for ~5h40m, then exits cleanly (jobs are capped at 6h).
 #   * Ten minutes in, each run queues the next one. `concurrency` lets only ONE run execute and
 #     keeps one queued, so the queued run starts the moment the current one finishes.
 #   * A run that ends within ten minutes (bad config, past watch_until) queues nothing, so a

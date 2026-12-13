@@ -168,6 +168,39 @@ class TestUniversal(unittest.TestCase):
         self.assertTrue(self.engine.last_cycle_ok)
         self.assertEqual([e.movie_title for e in events], ["Dune: Part Three"])
 
+    def test_seat_rechecks_are_spread_out_and_new_tickets_go_first(self) -> None:
+        self.cfg.watch.seat_recheck_seconds = 300
+        self.bot.handle_update(msg("/watch dune"))
+        self.engine.run_once()
+        days = ["2099-12-16", "2099-12-17", "2099-12-18"]
+        self.src.shows[DOOM] = [
+            show(f"d{d}{i}", DOOM, "Avengers: Doomsday", BALI, d) for d in days for i in range(3)
+        ]
+        self.assertEqual(len(self.engine.run_once()), 3)
+
+        checked: list[str] = []
+        real = self.src.seat_plan
+        self.src.seat_plan = lambda show_id, **k: checked.append(show_id) or real(show_id, **k)
+        self.engine.run_once()
+        self.assertEqual(checked, [], "maps were just read for the drop alerts")
+
+        for k in self.engine._seat_checked_at:
+            self.engine._seat_checked_at[k] -= 301
+        per_cycle = []
+        for _ in range(4):
+            checked.clear()
+            self.engine.run_once()
+            per_cycle.append(len(checked))
+        self.assertEqual(per_cycle, [3, 3, 3, 0], "one group per cycle, each rechecked once")
+
+        for k in self.engine._seat_checked_at:
+            self.engine._seat_checked_at[k] -= 301
+        self.src.shows[DUNE] = [show("new", DUNE, "Dune: Part Three", BALI, "2099-12-19")]
+        checked.clear()
+        events = self.engine.run_once()
+        self.assertEqual([e.movie_title for e in events], ["Dune: Part Three"])
+        self.assertEqual(checked[0], "new", "new tickets are handled before routine rechecks")
+
     def test_list_shows_and_seats_across_movies(self) -> None:
         self.bot.handle_update(msg("/watch dune"))
         self.engine.run_once()

@@ -39,6 +39,7 @@ class WatchConfig:
     dates: list[str]
     wildcard_first_available: bool = True
     poll_seconds: int = 60
+    seat_recheck_seconds: int = 0  # how often to re-read seat maps of known shows (0 = every cycle)
     request_delay_seconds: float = 1.2
     keep_watching_after_drop: bool = True
     watch_until: Optional[datetime] = None
@@ -175,6 +176,7 @@ def load_config(config_path: str | Path = "config.yaml", env_path: Optional[str 
         dates=[str(d).strip() for d in (watch_raw.get("dates") or []) if str(d).strip()],
         wildcard_first_available=bool(watch_raw.get("wildcard_first_available", True)),
         poll_seconds=max(10, int(watch_raw.get("poll_seconds", 60))),
+        seat_recheck_seconds=max(0, int(watch_raw.get("seat_recheck_seconds", 0))),
         request_delay_seconds=max(0.0, float(watch_raw.get("request_delay_seconds", 1.2))),
         keep_watching_after_drop=bool(watch_raw.get("keep_watching_after_drop", True)),
         watch_until=_parse_watch_until(watch_raw.get("watch_until")),

@@ -2,7 +2,7 @@
 
 A personal Telegram bot that watches **any movie at any Star Cineplex branch** (Bangladesh) and alerts you the minute tickets go on sale, with the best seats already picked and a one-tap **Book** link.
 
-It checks every 60 seconds, runs free on GitHub Actions (no PC needed) and is controlled from Telegram. It started as a watcher for *Avengers: Doomsday* at Bali Arcade, Chattogram, which is still the default watch.
+It looks for new tickets every 30 seconds, runs free on GitHub Actions (no PC needed) and is controlled from Telegram. It started as a watcher for *Avengers: Doomsday* at Bali Arcade, Chattogram, which is still the default watch.
 
 > **One copy per person.** The bot answers only its owner's Telegram chat. Fork the repository and run your own copy instead of sharing one bot. Booking and payment stay manual: the bot never touches your account.
 
@@ -16,7 +16,7 @@ It checks every 60 seconds, runs free on GitHub Actions (no PC needed) and is co
 - **Best seats picked for you:** scores every block of `group_size` seats side by side (row 50%, centre 35%, aisle/edge 10%, row spacing 5%; the back wall row is avoided) and sends the best block plus 2 backups.
 - **Hard-to-miss alerts:** a Telegram message with **Book** and 🔕 buttons, plus an ntfy alarm that can ring through Silent / Do Not Disturb and repeats at 0, 3, 6 and 9 minutes until you silence it.
 - **No false alarms:** a movie already on sale when you add it is recorded silently; you're alerted only for new showtimes and better seats.
-- **Health notices:** if the site can't be reached for 5 checks in a row you get a "watcher is BLIND" notice, and another when it recovers.
+- **Health notices:** if the site can't be reached for 10 checks in a row (about 5 minutes) you get a "watcher is BLIND" notice, and another when it recovers.
 
 ## Telegram Commands
 
@@ -51,7 +51,7 @@ You need a GitHub account, Telegram and (optionally) the ntfy app.
 6. **Actions** tab → enable workflows → **Star Cineplex Watcher** (left sidebar) → **Run workflow**.
 7. After about a minute, send `/movies` to your bot.
 
-Each run checks every 60 seconds for about 5.5 hours; ten minutes in, it queues the next run, which starts when the current one ends. The hourly schedule is only a backup, because GitHub often skips scheduled runs. To stop for good: **Actions → Star Cineplex Watcher → ⋯ → Disable workflow**, then cancel the running and queued runs. Cancelling alone just starts the queued run.
+Each run looks for new tickets every 30 seconds for about 5.5 hours; ten minutes in, it queues the next run, which starts when the current one ends. The hourly schedule is only a backup, because GitHub often skips scheduled runs. To stop for good: **Actions → Star Cineplex Watcher → ⋯ → Disable workflow**, then cancel the running and queued runs. Cancelling alone just starts the queued run.
 
 ### Updating the code
 
@@ -80,7 +80,7 @@ Useful flags:
 ## Configuration (`config.yaml`)
 
 - `movie`: the default watch (title, match words, `site_movie_id`). More movies are added from Telegram.
-- `watch`: check interval, optional fixed dates, `wildcard_first_available` (alert on any date), `watch_until`.
+- `watch`: `poll_seconds` (look for new tickets), `seat_recheck_seconds` (re-read seat maps of shows already on sale), optional fixed dates, `wildcard_first_available` (alert on any date), `watch_until`.
 - `seats`: `group_size`, `preference`, score weights, `alert_if_better_by` (default 6 points).
 - `alerts`: channels, escalation timing, `telegram_commands` (turn the bot's commands off with `false`).
 - `endpoints.kichole`: API base, organisation and default branch (Bali Arcade).
@@ -97,7 +97,7 @@ starcineplex.com is backed by a JSON API at `api.kichole.com`; no browser is nee
 | Live seat status | `inventory/api/shows/{show_id}/availability` |
 | Booking link in alerts | `https://starcineplex.com/shows/{show_id}/seats` |
 
-Each cycle makes one request per watched movie, plus seat-map requests only for new or open shows. This is an unofficial use of Star Cineplex's site API: keep the 60-second interval, and expect to update the client if the site changes.
+Each cycle makes one request per watched movie, plus seat maps: new shows right away, shows already on sale about every 5 minutes (a few per cycle, so it can take longer if you watch many movies). This is an unofficial use of Star Cineplex's site API: don't go below the 30-second interval, and expect to update the client if the site changes.
 
 *Legacy:* `endpoints.provider: "generic"` with `python watcher.py --sniff` and Playwright (`playwright install chromium`) is kept for other sites.
 

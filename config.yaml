@@ -20,12 +20,13 @@ watch:
     - "2026-12-19"
     - "2026-12-20"
   wildcard_first_available: true      # Alert on ANY bookable date even outside the list above
-  poll_seconds: 60                    # Honest 60s cadence (loop-based, no cron drift)
+  poll_seconds: 30                    # How often to look for new tickets / new showtimes
+  seat_recheck_seconds: 300           # How often to re-read seat maps of shows already on sale (better-seat alerts)
   request_delay_seconds: 1.2          # Polite pacing between API calls
   keep_watching_after_drop: true      # Keep catching new halls & better seats after first drop
   # watch_until: "2026-12-20T23:59:00+06:00"   # optional: stop watching ALL movies after this time
   state_file: "state.json"
-  health_alert_after_failures: 5      # Phone notice if this many cycles in a row fetch nothing (0 = off)
+  health_alert_after_failures: 10     # Phone notice if this many cycles in a row fetch nothing (0 = off)
 
 seats:
   group_size: 3

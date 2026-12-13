@@ -158,6 +158,11 @@ class ShowGroup:
     shows: list[Showtime] = field(default_factory=list)
 
 
+# Seat maps re-read per cycle for shows already on sale. Spreads the work so no single cycle
+# gets long: the Telegram bot can't answer while a cycle is running.
+MAX_SEAT_RECHECKS_PER_CYCLE = 5
+
+
 class WatcherEngine:
     """Orchestrates poll cycles over a watch list of movies x branches:
     fetch -> group -> score -> diff -> alert."""
@@ -184,6 +189,7 @@ class WatcherEngine:
         self._base_preference = cfg.seats.preference
         self.paused = False
         self._venue_cache: Optional[list[dict[str, str]]] = None
+        self._seat_checked_at: dict[str, float] = {}  # group key -> time.monotonic()
 
     # ------------------------------------------------------------ capabilities
     @property
@@ -437,7 +443,14 @@ class WatcherEngine:
 
         events: list[DiffEvent] = []
         state_dirty = False
-        for key in sorted(groups):
+        recheck = self._groups_due_for_recheck(state, groups, skip)
+
+        def has_new_shows(key: str) -> bool:
+            known = set(state.get("snapshots", {}).get(key, []))
+            return any(s.show_id not in known for s in groups[key].shows)
+
+        # New tickets first: their alerts must not wait for routine seat-map rechecks.
+        for key in sorted(groups, key=lambda k: (not has_new_shows(k), k)):
             if key in skip:
                 continue  # a failed fetch is NOT "zero shows": don't wipe the snapshot
             g = groups[key]
@@ -456,6 +469,7 @@ class WatcherEngine:
 
             if event_type in ("DROP", "NEW_SHOWTIME"):
                 new_shows = [show_map[sid] for sid in added_ids if sid in show_map]
+                self._seat_checked_at[key] = time.monotonic()
                 featured, rec, map_status = self._evaluate_best_seats(new_shows)
                 if rec is not None:
                     # Record baseline without triggering a duplicate SEAT_IMPROVED later.
@@ -469,8 +483,9 @@ class WatcherEngine:
                                 summary=rec.best.label if rec else map_status)
                 state_dirty = True
 
-            elif g.shows and self.cfg.watch.keep_watching_after_drop and self.cfg.endpoints.seat_map_public:
+            elif key in recheck:
                 # Steady state: did cancellations open a clearly better block?
+                self._seat_checked_at[key] = time.monotonic()
                 prev_best = state.get("best_seat", {}).get(key)
                 featured, rec, map_status = self._evaluate_best_seats(g.shows)
                 if rec is not None:
@@ -499,6 +514,31 @@ class WatcherEngine:
         if state_dirty:
             save_state(state, self.cfg.watch.state_file)
         return events
+
+    def _groups_due_for_recheck(
+        self, state: dict[str, Any], groups: dict[str, ShowGroup], skip: set[str]
+    ) -> set[str]:
+        """Known groups whose seat maps should be re-read this cycle, longest-waiting first."""
+        self._seat_checked_at = {k: t for k, t in self._seat_checked_at.items() if k in groups}
+        if not (self.cfg.watch.keep_watching_after_drop and self.cfg.endpoints.seat_map_public):
+            return set()
+        snapshots = state.get("snapshots", {})
+        known = [k for k, g in groups.items() if g.shows and k not in skip and snapshots.get(k)]
+        interval = self.cfg.watch.seat_recheck_seconds
+        if interval <= 0:
+            return set(known)
+        now = time.monotonic()
+        never = float("-inf")
+        due = [k for k in known if now - self._seat_checked_at.get(k, never) >= interval]
+        due.sort(key=lambda k: (self._seat_checked_at.get(k, never), k))
+        chosen: set[str] = set()
+        maps = 0
+        for k in due:
+            if chosen and maps + len(groups[k].shows) > MAX_SEAT_RECHECKS_PER_CYCLE:
+                break
+            chosen.add(k)
+            maps += len(groups[k].shows)
+        return chosen
 
     def _event(
         self,
