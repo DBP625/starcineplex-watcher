@@ -13,7 +13,7 @@
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, NTFY_TOPIC
 #
-# The watcher stops itself after watch.watch_until in config.yaml; disable this workflow
+# The watcher runs until you stop it (or until watch.watch_until, if set in config.yaml). To stop, disable this workflow
 # (Actions tab -> Star Cineplex Watcher -> "..." -> Disable workflow) once you have your tickets.
 
 name: Star Cineplex Watcher
